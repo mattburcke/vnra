@@ -1,0 +1,38 @@
+{
+    "parameters": {
+        "vm_size": "Standard_B1s",
+        "vm_image": "Ubuntu2204",
+        "cloudinit_file": "cloudinit.txt",
+        "subnet_name": "vm",
+        "vm_name_suffix": "-functional-vm",
+        "vnets": "select",
+        "vnet_list": ["spoke1", "spoke2", "spoke3"],
+        "delete_vms_after_test": false
+    },
+    "tests": [
+        {
+            "name": "Effective routes test", 
+            "description": "Display effective routes of VMs.",
+            "source_vnets": "select",
+            "source_vnet_list": ["spoke1"],
+            "target_vnets": "none",
+            "target_vnet_list": [],
+            "type": "shell",
+            "commands": [
+                "az network nic show-effective-route-table --ids `az vm show -g $rg -n __srcvm_name__ --query 'networkProfile.networkInterfaces[0].id' -o tsv` -o table | grep -E 'User|Internet|VNetPeering|VnetLocal'"
+            ]
+        },
+        {
+            "name": "Connectivity Test", 
+            "description": "Test basic connectivity between VMs in different spokes via the VNRA.",
+            "source_vnets": "select",
+            "source_vnet_list": ["spoke1"],
+            "target_vnets": "select",
+            "target_vnet_list": ["spoke2", "spoke3"],
+            "type": "run-command",
+            "commands": [
+                "ping -c 4 __dstvm_private_ip__ | grep -E 'packet loss|rtt'"
+            ]
+        }
+    ]
+}

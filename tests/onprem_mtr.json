@@ -1,0 +1,26 @@
+{
+    "parameters": {
+        "vm_size": "Standard_B1s",
+        "vm_image": "Ubuntu2204",
+        "cloudinit_file": "cloudinit.txt",
+        "subnet_name": "vm",
+        "vm_name_suffix": "-functional-vm",
+        "vnets": "select",
+        "vnet_list": ["spoke1", "onprem"],
+        "delete_vms_after_test": false
+    },
+    "tests": [
+        {
+            "name": "Connectivity Test", 
+            "description": "Test basic connectivity between VMs in different spokes.",
+            "source_vnets": "select",
+            "source_vnet_list": ["spoke1"],
+            "target_vnets": "select",
+            "target_vnet_list": ["onprem"],
+            "type": "run-command",
+            "commands": [
+                "mtr --report -T -P 22 __dstvm_private_ip__"
+            ]
+        }
+    ]
+}
