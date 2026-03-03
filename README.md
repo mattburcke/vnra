@@ -35,11 +35,13 @@ Each hub contains:
 │   ├── s2s_ping.json          # Ping connectivity test config
 │   ├── s2s_mtr.json           # MTR traceroute test config
 │   ├── s2s_iperf.json         # iperf3 throughput test config
+│   ├── s2s_iperf_bbr.json     # iperf3 throughput with BBR congestion control
 │   └── onprem_mtr.json        # On-premises MTR test config
 ├── infra_main.sh              # Deploy the full environment
 ├── set_scenario.sh            # Switch between routing scenarios
 ├── run_tests.sh               # Run functional tests
 ├── diagnose.sh                # Run diagnostics on the environment
+├── flowlogs.sh                # Query VNet Flow Logs from Log Analytics
 ├── cloudinit.txt              # Cloud-init config for test VMs
 └── vnra.azcli                 # Reference AZ CLI script (read-only)
 ```
@@ -166,6 +168,57 @@ Tests are defined in JSON configuration files under `tests/`. Each file specifie
 | `-c`, `--category` | `all` | Diagnostic category to run |
 | `-g`, `--resource-group` | `vnra-test` | Azure resource group name |
 | `--debug` | off | Enable debug-level logging |
+
+### 5. Query flow logs
+
+VNet Flow Logs are enabled on both hub VNets during deployment and sent to a shared Log Analytics workspace (with per-region storage accounts). Use `flowlogs.sh` to run pre-built KQL queries against the collected flow data.
+
+```bash
+# Run all queries (last 1 hour)
+./flowlogs.sh
+
+# Query denied flows in the last 24 hours
+./flowlogs.sh -q=denied -t=PT24H
+
+# Inspect VNRA traffic flows
+./flowlogs.sh -q=vnra -g=vnra-test
+
+# Top talkers in the last 15 minutes with debug output
+./flowlogs.sh -q=top -t=PT15M --debug
+```
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `-q`, `--query` | `all` | Query to run (see table below) |
+| `-g`, `--resource-group` | `vnra-test` | Azure resource group name |
+| `-t`, `--timespan` | `PT1H` | Time range in ISO 8601 duration (e.g. `PT15M`, `PT24H`, `P7D`) |
+| `--debug` | off | Enable debug-level logging |
+
+| Query | Description |
+|-------|-------------|
+| `all` | Run all queries below |
+| `summary` | Traffic summary by source/destination |
+| `denied` | Denied flows (NSG drops) |
+| `top` | Top talkers by bytes transferred |
+| `protocols` | Traffic breakdown by L4/L7 protocol |
+| `vnra` | Flows through VNRA IPs |
+| `nva` | Flows through NVA VM subnets |
+| `cross` | Cross-hub traffic (hub1 ↔ hub2) |
+| `onprem` | On-premises VPN traffic (192.168.0.0/24) |
+
+> **Note:** The workspace is discovered automatically. The script first looks for `<resource-group>-law`; if that doesn't exist it falls back to the first Log Analytics workspace found in the resource group. Flow log data may take 10–15 minutes to appear after deployment.
+
+## Idempotent deployment
+
+`infra_main.sh` is designed for safe re-runs — deploying the same environment twice produces the same result without errors. Several Azure-specific issues had to be addressed to achieve this:
+
+| Issue | Solution |
+|-------|----------|
+| **Inline subnets deleted on redeploy** — ARM treats the VNet's inline subnet list as the complete desired state, deleting any subnets not in the list (e.g. GatewaySubnet created separately). | Subnets are declared as **child resources** (`Microsoft.Network/virtualNetworks/subnets`) instead of inline, so ARM manages each subnet independently. |
+| **GatewaySubnet cannot be modified while VPN GW is attached** — Redeploying the Bicep template fails because the GatewaySubnet is in use. | GatewaySubnet is **created via Azure CLI** (not Bicep) before the VPN gateway, and skipped if it already exists. |
+| **OS disk storageAccountType cannot change** — Specifying `Premium_LRS` on an existing VM whose disk was created with a different type fails. | The `storageAccountType` property is **omitted** from the Bicep template, letting ARM use the existing value. |
+| **VPN gateway / local gateway create fails on existing resources** — `az network vnet-gateway create` and `az network local-gateway create` return errors when the resource already exists. | All VPN resources are **checked for existence** before creation (`az ... show` → skip if exists). |
+| **Route create fails if route exists** — `az network route-table route create` errors on duplicate routes. | An `ensure_route` helper function **checks for existing routes** and uses `update` or `create` accordingly. |
 
 ## Scenario diagrams
 

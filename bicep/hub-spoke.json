@@ -1,0 +1,722 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "_generator": {
+      "name": "bicep",
+      "version": "0.40.2.10011",
+      "templateHash": "17910112097690481099"
+    }
+  },
+  "parameters": {
+    "location": {
+      "type": "string",
+      "metadata": {
+        "description": "Azure region for all resources"
+      }
+    },
+    "hubName": {
+      "type": "string",
+      "metadata": {
+        "description": "Hub VNet name"
+      }
+    },
+    "hubAddressPrefix": {
+      "type": "string",
+      "metadata": {
+        "description": "Hub VNet address prefix (e.g., 10.1.0.0/24)"
+      }
+    },
+    "hubVnraSubnetPrefix": {
+      "type": "string",
+      "metadata": {
+        "description": "Hub VNRA subnet prefix (e.g., 10.1.0.0/26)"
+      }
+    },
+    "hubVmSubnetPrefix": {
+      "type": "string",
+      "metadata": {
+        "description": "Hub VM subnet prefix (e.g., 10.1.0.64/26)"
+      }
+    },
+    "spoke1Name": {
+      "type": "string",
+      "metadata": {
+        "description": "First spoke VNet name"
+      }
+    },
+    "spoke1AddressPrefix": {
+      "type": "string",
+      "metadata": {
+        "description": "First spoke VNet address prefix"
+      }
+    },
+    "spoke1SubnetPrefix": {
+      "type": "string",
+      "metadata": {
+        "description": "First spoke VM subnet prefix"
+      }
+    },
+    "spoke2Name": {
+      "type": "string",
+      "metadata": {
+        "description": "Second spoke VNet name"
+      }
+    },
+    "spoke2AddressPrefix": {
+      "type": "string",
+      "metadata": {
+        "description": "Second spoke VNet address prefix"
+      }
+    },
+    "spoke2SubnetPrefix": {
+      "type": "string",
+      "metadata": {
+        "description": "Second spoke VM subnet prefix"
+      }
+    },
+    "vnraName": {
+      "type": "string",
+      "metadata": {
+        "description": "Virtual Network Routing Appliance name"
+      }
+    },
+    "vnraBandwidthGbps": {
+      "type": "int",
+      "defaultValue": 10,
+      "metadata": {
+        "description": "VNRA bandwidth in Gbps"
+      }
+    },
+    "nvaVmName": {
+      "type": "string",
+      "metadata": {
+        "description": "NVA VM name"
+      }
+    },
+    "vmSize": {
+      "type": "string",
+      "defaultValue": "Standard_D4s_v5",
+      "metadata": {
+        "description": "VM size for the NVA"
+      }
+    },
+    "adminUsername": {
+      "type": "string",
+      "metadata": {
+        "description": "Admin username for the NVA VM"
+      }
+    },
+    "adminSshPublicKey": {
+      "type": "string",
+      "metadata": {
+        "description": "SSH public key for the NVA VM"
+      }
+    },
+    "nsgName": {
+      "type": "string",
+      "metadata": {
+        "description": "Network Security Group name"
+      }
+    },
+    "deployGatewaySubnet": {
+      "type": "bool",
+      "defaultValue": false,
+      "metadata": {
+        "description": "Deploy a GatewaySubnet route table in the hub (for VPN)"
+      }
+    },
+    "myPublicIp": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Your public IP for SSH access preservation in route tables (optional)"
+      }
+    }
+  },
+  "variables": {
+    "vnraSubnetOctets": "[split(split(parameters('hubVnraSubnetPrefix'), '/')[0], '.')]",
+    "vnraIp": "[format('{0}.{1}.{2}.{3}', variables('vnraSubnetOctets')[0], variables('vnraSubnetOctets')[1], variables('vnraSubnetOctets')[2], add(int(variables('vnraSubnetOctets')[3]), 4))]",
+    "spoke1RtName": "[format('{0}-rt', parameters('spoke1Name'))]",
+    "spoke2RtName": "[format('{0}-rt', parameters('spoke2Name'))]",
+    "hubVmRtName": "[format('{0}vm-rt', parameters('hubName'))]",
+    "hubVnraRtName": "[format('{0}vnra-rt', parameters('hubName'))]",
+    "hubGwRtName": "[format('{0}gw-rt', parameters('hubName'))]",
+    "myPcRoute": "[if(not(empty(parameters('myPublicIp'))), createArray(createObject('name', 'mypc', 'properties', createObject('addressPrefix', format('{0}/32', parameters('myPublicIp')), 'nextHopType', 'Internet'))), createArray())]",
+    "cloudInit": "[base64('#cloud-config\r\npackages:\r\n  - iperf3\r\n  - qperf\r\n  - traceroute\r\n  - mtr\r\n  - nmap\r\n  - curl\r\n  - net-tools\r\n  - netperf\r\nwrite_files:\r\n  - path: /etc/sysctl.d/99-nva.conf\r\n    content: |\r\n      net.ipv4.ip_forward=1\r\n      net.ipv4.conf.all.accept_redirects=0\r\n      net.ipv4.conf.all.send_redirects=0\r\nruncmd:\r\n  - sysctl -p /etc/sysctl.d/99-nva.conf\r\n  - iptables -t nat -A POSTROUTING ! -d 10.0.0.0/8 ! -d 172.16.0.0/12 ! -d 192.168.0.0/16 -j MASQUERADE\r\n  - iptables -A FORWARD -j ACCEPT\r\n  - echo \"NVA cloud-init configuration complete\"\r\n')]",
+    "vnraNsgName": "[format('{0}-vnra-nsg', parameters('hubName'))]"
+  },
+  "resources": [
+    {
+      "type": "Microsoft.Network/networkSecurityGroups",
+      "apiVersion": "2024-05-01",
+      "name": "[parameters('nsgName')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "securityRules": [
+          {
+            "name": "AllowSSH",
+            "properties": {
+              "priority": 1000,
+              "access": "Allow",
+              "protocol": "Tcp",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "*",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "22"
+            }
+          },
+          {
+            "name": "AllowICMP",
+            "properties": {
+              "priority": 1010,
+              "access": "Allow",
+              "protocol": "Icmp",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "*",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "*"
+            }
+          },
+          {
+            "name": "AllowRFC1918",
+            "properties": {
+              "priority": 1020,
+              "access": "Allow",
+              "protocol": "*",
+              "direction": "Inbound",
+              "sourceAddressPrefixes": [
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16"
+              ],
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "*"
+            }
+          },
+          {
+            "name": "AllowIperf",
+            "properties": {
+              "priority": 1030,
+              "access": "Allow",
+              "protocol": "Tcp",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "*",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "5201"
+            }
+          },
+          {
+            "name": "AllowQperf",
+            "properties": {
+              "priority": 1040,
+              "access": "Allow",
+              "protocol": "Tcp",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "*",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "19765"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.Network/networkSecurityGroups",
+      "apiVersion": "2024-05-01",
+      "name": "[variables('vnraNsgName')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "securityRules": [
+          {
+            "name": "AllowSSH",
+            "properties": {
+              "priority": 1000,
+              "access": "Allow",
+              "protocol": "Tcp",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "*",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "22"
+            }
+          },
+          {
+            "name": "AllowICMP",
+            "properties": {
+              "priority": 1010,
+              "access": "Allow",
+              "protocol": "Icmp",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "*",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "*"
+            }
+          },
+          {
+            "name": "AllowRFC1918",
+            "properties": {
+              "priority": 1020,
+              "access": "Allow",
+              "protocol": "*",
+              "direction": "Inbound",
+              "sourceAddressPrefixes": [
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16"
+              ],
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "*"
+            }
+          },
+          {
+            "name": "DenyHTTP",
+            "properties": {
+              "priority": 1050,
+              "access": "Deny",
+              "protocol": "Tcp",
+              "direction": "Inbound",
+              "sourceAddressPrefix": "*",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "80"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.Network/routeTables",
+      "apiVersion": "2024-05-01",
+      "name": "[variables('spoke1RtName')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "routes": "[concat(variables('myPcRoute'), createArray(createObject('name', format('to-{0}', parameters('spoke2Name')), 'properties', createObject('addressPrefix', parameters('spoke2AddressPrefix'), 'nextHopType', 'VirtualAppliance', 'nextHopIpAddress', variables('vnraIp'))), createObject('name', format('to-{0}', parameters('hubName')), 'properties', createObject('addressPrefix', parameters('hubAddressPrefix'), 'nextHopType', 'VirtualAppliance', 'nextHopIpAddress', variables('vnraIp')))))]"
+      }
+    },
+    {
+      "type": "Microsoft.Network/routeTables",
+      "apiVersion": "2024-05-01",
+      "name": "[variables('spoke2RtName')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "routes": "[concat(variables('myPcRoute'), createArray(createObject('name', format('to-{0}', parameters('spoke1Name')), 'properties', createObject('addressPrefix', parameters('spoke1AddressPrefix'), 'nextHopType', 'VirtualAppliance', 'nextHopIpAddress', variables('vnraIp'))), createObject('name', format('to-{0}', parameters('hubName')), 'properties', createObject('addressPrefix', parameters('hubAddressPrefix'), 'nextHopType', 'VirtualAppliance', 'nextHopIpAddress', variables('vnraIp')))))]"
+      }
+    },
+    {
+      "type": "Microsoft.Network/routeTables",
+      "apiVersion": "2024-05-01",
+      "name": "[variables('hubVmRtName')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "routes": "[concat(variables('myPcRoute'), createArray(createObject('name', format('to-{0}', parameters('spoke1Name')), 'properties', createObject('addressPrefix', parameters('spoke1AddressPrefix'), 'nextHopType', 'VirtualAppliance', 'nextHopIpAddress', variables('vnraIp'))), createObject('name', format('to-{0}', parameters('spoke2Name')), 'properties', createObject('addressPrefix', parameters('spoke2AddressPrefix'), 'nextHopType', 'VirtualAppliance', 'nextHopIpAddress', variables('vnraIp')))))]"
+      }
+    },
+    {
+      "type": "Microsoft.Network/routeTables",
+      "apiVersion": "2024-05-01",
+      "name": "[variables('hubVnraRtName')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "routes": []
+      }
+    },
+    {
+      "condition": "[parameters('deployGatewaySubnet')]",
+      "type": "Microsoft.Network/routeTables",
+      "apiVersion": "2024-05-01",
+      "name": "[variables('hubGwRtName')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "routes": []
+      }
+    },
+    {
+      "type": "Microsoft.Network/virtualNetworks",
+      "apiVersion": "2024-05-01",
+      "name": "[parameters('hubName')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "addressSpace": {
+          "addressPrefixes": [
+            "[parameters('hubAddressPrefix')]"
+          ]
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Network/virtualNetworks/subnets",
+      "apiVersion": "2024-05-01",
+      "name": "[format('{0}/{1}', parameters('hubName'), 'VirtualNetworkApplianceSubnet')]",
+      "properties": {
+        "addressPrefix": "[parameters('hubVnraSubnetPrefix')]",
+        "networkSecurityGroup": {
+          "id": "[resourceId('Microsoft.Network/networkSecurityGroups', variables('vnraNsgName'))]"
+        },
+        "routeTable": {
+          "id": "[resourceId('Microsoft.Network/routeTables', variables('hubVnraRtName'))]"
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/virtualNetworks', parameters('hubName'))]",
+        "[resourceId('Microsoft.Network/routeTables', variables('hubVnraRtName'))]",
+        "[resourceId('Microsoft.Network/networkSecurityGroups', variables('vnraNsgName'))]"
+      ]
+    },
+    {
+      "type": "Microsoft.Network/virtualNetworks/subnets",
+      "apiVersion": "2024-05-01",
+      "name": "[format('{0}/{1}', parameters('hubName'), 'vm')]",
+      "properties": {
+        "addressPrefix": "[parameters('hubVmSubnetPrefix')]",
+        "networkSecurityGroup": {
+          "id": "[resourceId('Microsoft.Network/networkSecurityGroups', parameters('nsgName'))]"
+        },
+        "routeTable": {
+          "id": "[resourceId('Microsoft.Network/routeTables', variables('hubVmRtName'))]"
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/routeTables', variables('hubVmRtName'))]",
+        "[resourceId('Microsoft.Network/virtualNetworks', parameters('hubName'))]",
+        "[resourceId('Microsoft.Network/virtualNetworks/subnets', parameters('hubName'), 'VirtualNetworkApplianceSubnet')]",
+        "[resourceId('Microsoft.Network/networkSecurityGroups', parameters('nsgName'))]"
+      ]
+    },
+    {
+      "type": "Microsoft.Network/virtualNetworks",
+      "apiVersion": "2024-05-01",
+      "name": "[parameters('spoke1Name')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "addressSpace": {
+          "addressPrefixes": [
+            "[parameters('spoke1AddressPrefix')]"
+          ]
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Network/virtualNetworks/subnets",
+      "apiVersion": "2024-05-01",
+      "name": "[format('{0}/{1}', parameters('spoke1Name'), 'vm')]",
+      "properties": {
+        "addressPrefix": "[parameters('spoke1SubnetPrefix')]",
+        "networkSecurityGroup": {
+          "id": "[resourceId('Microsoft.Network/networkSecurityGroups', parameters('nsgName'))]"
+        },
+        "routeTable": {
+          "id": "[resourceId('Microsoft.Network/routeTables', variables('spoke1RtName'))]"
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/networkSecurityGroups', parameters('nsgName'))]",
+        "[resourceId('Microsoft.Network/routeTables', variables('spoke1RtName'))]",
+        "[resourceId('Microsoft.Network/virtualNetworks', parameters('spoke1Name'))]"
+      ]
+    },
+    {
+      "type": "Microsoft.Network/virtualNetworks",
+      "apiVersion": "2024-05-01",
+      "name": "[parameters('spoke2Name')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "addressSpace": {
+          "addressPrefixes": [
+            "[parameters('spoke2AddressPrefix')]"
+          ]
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Network/virtualNetworks/subnets",
+      "apiVersion": "2024-05-01",
+      "name": "[format('{0}/{1}', parameters('spoke2Name'), 'vm')]",
+      "properties": {
+        "addressPrefix": "[parameters('spoke2SubnetPrefix')]",
+        "networkSecurityGroup": {
+          "id": "[resourceId('Microsoft.Network/networkSecurityGroups', parameters('nsgName'))]"
+        },
+        "routeTable": {
+          "id": "[resourceId('Microsoft.Network/routeTables', variables('spoke2RtName'))]"
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/networkSecurityGroups', parameters('nsgName'))]",
+        "[resourceId('Microsoft.Network/routeTables', variables('spoke2RtName'))]",
+        "[resourceId('Microsoft.Network/virtualNetworks', parameters('spoke2Name'))]"
+      ]
+    },
+    {
+      "type": "Microsoft.Network/virtualNetworks/virtualNetworkPeerings",
+      "apiVersion": "2024-05-01",
+      "name": "[format('{0}/{1}', parameters('hubName'), format('{0}2{1}', parameters('hubName'), parameters('spoke1Name')))]",
+      "properties": {
+        "allowVirtualNetworkAccess": true,
+        "allowForwardedTraffic": true,
+        "remoteVirtualNetwork": {
+          "id": "[resourceId('Microsoft.Network/virtualNetworks', parameters('spoke1Name'))]"
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/virtualNetworks', parameters('hubName'))]",
+        "[resourceId('Microsoft.Network/virtualNetworks', parameters('spoke1Name'))]"
+      ]
+    },
+    {
+      "type": "Microsoft.Network/virtualNetworks/virtualNetworkPeerings",
+      "apiVersion": "2024-05-01",
+      "name": "[format('{0}/{1}', parameters('spoke1Name'), format('{0}2{1}', parameters('spoke1Name'), parameters('hubName')))]",
+      "properties": {
+        "allowVirtualNetworkAccess": true,
+        "allowForwardedTraffic": true,
+        "remoteVirtualNetwork": {
+          "id": "[resourceId('Microsoft.Network/virtualNetworks', parameters('hubName'))]"
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/virtualNetworks', parameters('hubName'))]",
+        "[resourceId('Microsoft.Network/virtualNetworks', parameters('spoke1Name'))]"
+      ]
+    },
+    {
+      "type": "Microsoft.Network/virtualNetworks/virtualNetworkPeerings",
+      "apiVersion": "2024-05-01",
+      "name": "[format('{0}/{1}', parameters('hubName'), format('{0}2{1}', parameters('hubName'), parameters('spoke2Name')))]",
+      "properties": {
+        "allowVirtualNetworkAccess": true,
+        "allowForwardedTraffic": true,
+        "remoteVirtualNetwork": {
+          "id": "[resourceId('Microsoft.Network/virtualNetworks', parameters('spoke2Name'))]"
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/virtualNetworks', parameters('hubName'))]",
+        "[resourceId('Microsoft.Network/virtualNetworks', parameters('spoke2Name'))]"
+      ]
+    },
+    {
+      "type": "Microsoft.Network/virtualNetworks/virtualNetworkPeerings",
+      "apiVersion": "2024-05-01",
+      "name": "[format('{0}/{1}', parameters('spoke2Name'), format('{0}2{1}', parameters('spoke2Name'), parameters('hubName')))]",
+      "properties": {
+        "allowVirtualNetworkAccess": true,
+        "allowForwardedTraffic": true,
+        "remoteVirtualNetwork": {
+          "id": "[resourceId('Microsoft.Network/virtualNetworks', parameters('hubName'))]"
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/virtualNetworks', parameters('hubName'))]",
+        "[resourceId('Microsoft.Network/virtualNetworks', parameters('spoke2Name'))]"
+      ]
+    },
+    {
+      "type": "Microsoft.Network/virtualNetworks/virtualNetworkPeerings",
+      "apiVersion": "2024-05-01",
+      "name": "[format('{0}/{1}', parameters('spoke1Name'), format('{0}2{1}', parameters('spoke1Name'), parameters('spoke2Name')))]",
+      "properties": {
+        "allowVirtualNetworkAccess": true,
+        "allowForwardedTraffic": true,
+        "remoteVirtualNetwork": {
+          "id": "[resourceId('Microsoft.Network/virtualNetworks', parameters('spoke2Name'))]"
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/virtualNetworks', parameters('spoke1Name'))]",
+        "[resourceId('Microsoft.Network/virtualNetworks', parameters('spoke2Name'))]"
+      ]
+    },
+    {
+      "type": "Microsoft.Network/virtualNetworks/virtualNetworkPeerings",
+      "apiVersion": "2024-05-01",
+      "name": "[format('{0}/{1}', parameters('spoke2Name'), format('{0}2{1}', parameters('spoke2Name'), parameters('spoke1Name')))]",
+      "properties": {
+        "allowVirtualNetworkAccess": true,
+        "allowForwardedTraffic": true,
+        "remoteVirtualNetwork": {
+          "id": "[resourceId('Microsoft.Network/virtualNetworks', parameters('spoke1Name'))]"
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/virtualNetworks', parameters('spoke1Name'))]",
+        "[resourceId('Microsoft.Network/virtualNetworks', parameters('spoke2Name'))]"
+      ]
+    },
+    {
+      "type": "Microsoft.Network/virtualNetworkAppliances",
+      "apiVersion": "2025-07-01",
+      "name": "[parameters('vnraName')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "bandwidthInGbps": "[parameters('vnraBandwidthGbps')]",
+        "subnet": {
+          "id": "[resourceId('Microsoft.Network/virtualNetworks/subnets', parameters('hubName'), 'VirtualNetworkApplianceSubnet')]"
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/virtualNetworks/subnets', parameters('hubName'), 'VirtualNetworkApplianceSubnet')]"
+      ]
+    },
+    {
+      "type": "Microsoft.Network/publicIPAddresses",
+      "apiVersion": "2024-05-01",
+      "name": "[format('{0}-pip', parameters('nvaVmName'))]",
+      "location": "[parameters('location')]",
+      "sku": {
+        "name": "Standard"
+      },
+      "properties": {
+        "publicIPAllocationMethod": "Static"
+      }
+    },
+    {
+      "type": "Microsoft.Network/networkInterfaces",
+      "apiVersion": "2024-05-01",
+      "name": "[format('{0}-nic', parameters('nvaVmName'))]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "enableIPForwarding": true,
+        "ipConfigurations": [
+          {
+            "name": "ipconfig1",
+            "properties": {
+              "subnet": {
+                "id": "[resourceId('Microsoft.Network/virtualNetworks/subnets', parameters('hubName'), 'vm')]"
+              },
+              "privateIPAllocationMethod": "Dynamic",
+              "publicIPAddress": {
+                "id": "[resourceId('Microsoft.Network/publicIPAddresses', format('{0}-pip', parameters('nvaVmName')))]"
+              }
+            }
+          }
+        ],
+        "networkSecurityGroup": {
+          "id": "[resourceId('Microsoft.Network/networkSecurityGroups', parameters('nsgName'))]"
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/virtualNetworks/subnets', parameters('hubName'), 'vm')]",
+        "[resourceId('Microsoft.Network/networkSecurityGroups', parameters('nsgName'))]",
+        "[resourceId('Microsoft.Network/publicIPAddresses', format('{0}-pip', parameters('nvaVmName')))]"
+      ]
+    },
+    {
+      "type": "Microsoft.Compute/virtualMachines",
+      "apiVersion": "2024-07-01",
+      "name": "[parameters('nvaVmName')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "hardwareProfile": {
+          "vmSize": "[parameters('vmSize')]"
+        },
+        "osProfile": {
+          "computerName": "[parameters('nvaVmName')]",
+          "adminUsername": "[parameters('adminUsername')]",
+          "customData": "[variables('cloudInit')]",
+          "linuxConfiguration": {
+            "disablePasswordAuthentication": true,
+            "ssh": {
+              "publicKeys": [
+                {
+                  "path": "[format('/home/{0}/.ssh/authorized_keys', parameters('adminUsername'))]",
+                  "keyData": "[parameters('adminSshPublicKey')]"
+                }
+              ]
+            }
+          }
+        },
+        "storageProfile": {
+          "imageReference": {
+            "publisher": "Canonical",
+            "offer": "0001-com-ubuntu-server-jammy",
+            "sku": "22_04-lts-gen2",
+            "version": "latest"
+          },
+          "osDisk": {
+            "createOption": "FromImage"
+          }
+        },
+        "networkProfile": {
+          "networkInterfaces": [
+            {
+              "id": "[resourceId('Microsoft.Network/networkInterfaces', format('{0}-nic', parameters('nvaVmName')))]"
+            }
+          ]
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/networkInterfaces', format('{0}-nic', parameters('nvaVmName')))]"
+      ]
+    }
+  ],
+  "outputs": {
+    "hubVnetName": {
+      "type": "string",
+      "value": "[parameters('hubName')]"
+    },
+    "hubVnetId": {
+      "type": "string",
+      "value": "[resourceId('Microsoft.Network/virtualNetworks', parameters('hubName'))]"
+    },
+    "spoke1VnetName": {
+      "type": "string",
+      "value": "[parameters('spoke1Name')]"
+    },
+    "spoke1VnetId": {
+      "type": "string",
+      "value": "[resourceId('Microsoft.Network/virtualNetworks', parameters('spoke1Name'))]"
+    },
+    "spoke2VnetName": {
+      "type": "string",
+      "value": "[parameters('spoke2Name')]"
+    },
+    "spoke2VnetId": {
+      "type": "string",
+      "value": "[resourceId('Microsoft.Network/virtualNetworks', parameters('spoke2Name'))]"
+    },
+    "vnraIpAddress": {
+      "type": "string",
+      "value": "[variables('vnraIp')]"
+    },
+    "nvaPublicIp": {
+      "type": "string",
+      "value": "[reference(resourceId('Microsoft.Network/publicIPAddresses', format('{0}-pip', parameters('nvaVmName'))), '2024-05-01').ipAddress]"
+    },
+    "nvaPrivateIp": {
+      "type": "string",
+      "value": "[reference(resourceId('Microsoft.Network/networkInterfaces', format('{0}-nic', parameters('nvaVmName'))), '2024-05-01').ipConfigurations[0].properties.privateIPAddress]"
+    },
+    "spoke1RtName": {
+      "type": "string",
+      "value": "[variables('spoke1RtName')]"
+    },
+    "spoke2RtName": {
+      "type": "string",
+      "value": "[variables('spoke2RtName')]"
+    },
+    "hubVmRtName": {
+      "type": "string",
+      "value": "[variables('hubVmRtName')]"
+    },
+    "hubVnraRtName": {
+      "type": "string",
+      "value": "[variables('hubVnraRtName')]"
+    },
+    "hubGwRtName": {
+      "type": "string",
+      "value": "[if(parameters('deployGatewaySubnet'), variables('hubGwRtName'), '')]"
+    },
+    "nsgName": {
+      "type": "string",
+      "value": "[parameters('nsgName')]"
+    }
+  }
+}

@@ -1,4 +1,4 @@
-#!env bash
+#!/usr/bin/env bash
 ############################################################################
 # VNRA Test Environment - Infrastructure Deployment Script
 #
@@ -138,6 +138,19 @@ function log_info()  { echo "$(date -u +"%Y-%m-%dT%H:%M:%SZ") INFO:    $*"; }
 function log_debug() { if [[ "$debug" == "yes" ]]; then echo "$(date -u +"%Y-%m-%dT%H:%M:%SZ") DEBUG:   $*"; fi; }
 function log_warn()  { echo "$(date -u +"%Y-%m-%dT%H:%M:%SZ") WARNING: $*"; }
 
+# Create or update a route (idempotent)
+function ensure_route() {
+    local rt=$1 name=$2 prefix=$3 nexthop=$4
+    if az network route-table route show -n "$name" -g "$rg" --route-table-name "$rt" &>/dev/null; then
+        az network route-table route update -n "$name" -g "$rg" --route-table-name "$rt" \
+            --next-hop-ip-address "$nexthop" -o none
+    else
+        az network route-table route create -n "$name" -g "$rg" --route-table-name "$rt" \
+            --address-prefix "$prefix" --next-hop-type VirtualAppliance \
+            --next-hop-ip-address "$nexthop" -o none
+    fi
+}
+
 ##############################################
 # Feature Registration
 ##############################################
@@ -172,12 +185,10 @@ az group create -n $rg -l $location -o none
 
 log_info "Deploying Hub1 environment ($location)..."
 
-# Only deploy GatewaySubnet when VPN is requested
+# Only create GW route table when VPN is requested
 deploy_gw="false"
-gw_prefix=""
 if [[ "$create_vpn" == "yes" ]]; then
     deploy_gw="true"
-    gw_prefix="$hub1_gw_subnet_prefix"
 fi
 
 hub1_outputs=$(az deployment group create \
@@ -204,7 +215,6 @@ hub1_outputs=$(az deployment group create \
         adminSshPublicKey="$ssh_pubkey" \
         nsgName="$hub1_nsg_name" \
         deployGatewaySubnet=$deploy_gw \
-        hubGwSubnetPrefix="$gw_prefix" \
         myPublicIp="$myip" \
     --query 'properties.outputs' -o json)
 
@@ -277,38 +287,99 @@ if [[ "$create_hub2" == "yes" ]]; then
 
     # Hub1 spoke routes -> hub2 destinations (via hub1 VNRA)
     for rt in ${spoke1_name}-rt ${spoke2_name}-rt; do
-        az network route-table route create -n to-${spoke3_name} -g $rg --route-table-name $rt \
-            --address-prefix $spoke3_prefix --next-hop-type VirtualAppliance --next-hop-ip-address $vnra1_ip -o none
-        az network route-table route create -n to-${spoke4_name} -g $rg --route-table-name $rt \
-            --address-prefix $spoke4_prefix --next-hop-type VirtualAppliance --next-hop-ip-address $vnra1_ip -o none
-        az network route-table route create -n to-${hub2_name} -g $rg --route-table-name $rt \
-            --address-prefix $hub2_prefix --next-hop-type VirtualAppliance --next-hop-ip-address $vnra1_ip -o none
+        ensure_route "$rt" "to-${spoke3_name}" "$spoke3_prefix" "$vnra1_ip"
+        ensure_route "$rt" "to-${spoke4_name}" "$spoke4_prefix" "$vnra1_ip"
+        ensure_route "$rt" "to-${hub2_name}"   "$hub2_prefix"   "$vnra1_ip"
     done
 
     # Hub2 spoke routes -> hub1 destinations (via hub2 VNRA)
     for rt in ${spoke3_name}-rt ${spoke4_name}-rt; do
-        az network route-table route create -n to-${spoke1_name} -g $rg --route-table-name $rt \
-            --address-prefix $spoke1_prefix --next-hop-type VirtualAppliance --next-hop-ip-address $vnra2_ip -o none
-        az network route-table route create -n to-${spoke2_name} -g $rg --route-table-name $rt \
-            --address-prefix $spoke2_prefix --next-hop-type VirtualAppliance --next-hop-ip-address $vnra2_ip -o none
-        az network route-table route create -n to-${hub1_name} -g $rg --route-table-name $rt \
-            --address-prefix $hub1_prefix --next-hop-type VirtualAppliance --next-hop-ip-address $vnra2_ip -o none
+        ensure_route "$rt" "to-${spoke1_name}" "$spoke1_prefix" "$vnra2_ip"
+        ensure_route "$rt" "to-${spoke2_name}" "$spoke2_prefix" "$vnra2_ip"
+        ensure_route "$rt" "to-${hub1_name}"   "$hub1_prefix"   "$vnra2_ip"
     done
 
     # VNRA subnet cross-hub forwarding routes
     # Hub1 VNRA -> hub2 VNRA for hub2 spoke traffic
-    az network route-table route create -n to-${spoke3_name} -g $rg --route-table-name ${hub1_name}vnra-rt \
-        --address-prefix $spoke3_prefix --next-hop-type VirtualAppliance --next-hop-ip-address $vnra2_ip -o none
-    az network route-table route create -n to-${spoke4_name} -g $rg --route-table-name ${hub1_name}vnra-rt \
-        --address-prefix $spoke4_prefix --next-hop-type VirtualAppliance --next-hop-ip-address $vnra2_ip -o none
+    ensure_route "${hub1_name}vnra-rt" "to-${spoke3_name}" "$spoke3_prefix" "$vnra2_ip"
+    ensure_route "${hub1_name}vnra-rt" "to-${spoke4_name}" "$spoke4_prefix" "$vnra2_ip"
     # Hub2 VNRA -> hub1 VNRA for hub1 spoke traffic
-    az network route-table route create -n to-${spoke1_name} -g $rg --route-table-name ${hub2_name}vnra-rt \
-        --address-prefix $spoke1_prefix --next-hop-type VirtualAppliance --next-hop-ip-address $vnra1_ip -o none
-    az network route-table route create -n to-${spoke2_name} -g $rg --route-table-name ${hub2_name}vnra-rt \
-        --address-prefix $spoke2_prefix --next-hop-type VirtualAppliance --next-hop-ip-address $vnra1_ip -o none
+    ensure_route "${hub2_name}vnra-rt" "to-${spoke1_name}" "$spoke1_prefix" "$vnra1_ip"
+    ensure_route "${hub2_name}vnra-rt" "to-${spoke2_name}" "$spoke2_prefix" "$vnra1_ip"
 
     log_debug "Cross-hub routes configured."
 fi
+
+##############################################
+# VNet Flow Logs
+##############################################
+
+log_info "Configuring VNet Flow Logs..."
+
+# Storage account names must be globally unique, 3-24 lowercase alphanumeric.
+# Each flow log needs a storage account in the same region, so create one per location.
+flowlog_storage1="${rg}flowlogs1"
+flowlog_storage1=$(echo "$flowlog_storage1" | tr -cd 'a-z0-9' | head -c 24)
+flowlog_workspace="${rg}-law"
+
+# Create storage account for hub1 location (idempotent)
+if ! az storage account show -n "$flowlog_storage1" -g "$rg" &>/dev/null; then
+    log_debug "Creating storage account $flowlog_storage1 in $location..."
+    az storage account create -n "$flowlog_storage1" -g "$rg" -l "$location" \
+        --sku Standard_LRS --kind StorageV2 -o none
+else
+    log_debug "Storage account $flowlog_storage1 already exists."
+fi
+
+# Create shared Log Analytics workspace (idempotent)
+if ! az monitor log-analytics workspace show -n "$flowlog_workspace" -g "$rg" &>/dev/null; then
+    log_debug "Creating Log Analytics workspace $flowlog_workspace..."
+    az monitor log-analytics workspace create -n "$flowlog_workspace" -g "$rg" -l "$location" -o none
+else
+    log_debug "Log Analytics workspace $flowlog_workspace already exists."
+fi
+
+# Hub1 VNet Flow Log
+log_debug "Configuring flow log for $hub1_name..."
+if az network watcher flow-log show --name "${hub1_name}-flowlog" -l "$location" &>/dev/null; then
+    log_debug "Flow log ${hub1_name}-flowlog already exists."
+else
+    az network watcher flow-log create -l "$location" -n "${hub1_name}-flowlog" \
+        --vnet "$hub1_name" --resource-group "$rg" \
+        --storage-account "$flowlog_storage1" \
+        --workspace "$flowlog_workspace" \
+        --interval 10 --traffic-analytics true -o none
+fi
+
+# Hub2 VNet Flow Log (may need a separate storage account if in a different region)
+if [[ "$create_hub2" == "yes" ]]; then
+    if [[ "$location2" == "$location" ]]; then
+        flowlog_storage2="$flowlog_storage1"
+    else
+        flowlog_storage2="${rg}flowlogs2"
+        flowlog_storage2=$(echo "$flowlog_storage2" | tr -cd 'a-z0-9' | head -c 24)
+        if ! az storage account show -n "$flowlog_storage2" -g "$rg" &>/dev/null; then
+            log_debug "Creating storage account $flowlog_storage2 in $location2..."
+            az storage account create -n "$flowlog_storage2" -g "$rg" -l "$location2" \
+                --sku Standard_LRS --kind StorageV2 -o none
+        else
+            log_debug "Storage account $flowlog_storage2 already exists."
+        fi
+    fi
+
+    log_debug "Configuring flow log for $hub2_name..."
+    if az network watcher flow-log show --name "${hub2_name}-flowlog" -l "$location2" &>/dev/null; then
+        log_debug "Flow log ${hub2_name}-flowlog already exists."
+    else
+        az network watcher flow-log create -l "$location2" -n "${hub2_name}-flowlog" \
+            --vnet "$hub2_name" --resource-group "$rg" \
+            --storage-account "$flowlog_storage2" \
+            --workspace "$flowlog_workspace" \
+            --interval 10 --traffic-analytics true -o none
+    fi
+fi
+
+log_debug "VNet Flow Logs configured."
 
 ##############################################
 # On-premises VPN Simulation
@@ -319,12 +390,31 @@ if [[ "$create_vpn" == "yes" ]]; then
 
     vpn_shared_key=$(openssl rand -base64 24)
 
+    # Get the GW route table name from Bicep outputs
+    hub1_gw_rt_name=$(echo "$hub1_outputs" | jq -r '.hubGwRtName.value')
+
+    # Create GatewaySubnet in hub1 (idempotent - won't fail if it exists)
+    log_debug "Creating GatewaySubnet in $hub1_name..."
+    if ! az network vnet subnet show -g $rg --vnet-name $hub1_name -n GatewaySubnet &>/dev/null; then
+        az network vnet subnet create -g $rg --vnet-name $hub1_name \
+            -n GatewaySubnet --address-prefix $hub1_gw_subnet_prefix \
+            --route-table "$hub1_gw_rt_name" -o none
+    else
+        log_debug "GatewaySubnet already exists, updating route table association..."
+        az network vnet subnet update -g $rg --vnet-name $hub1_name \
+            -n GatewaySubnet --route-table "$hub1_gw_rt_name" -o none
+    fi
+
     log_debug "Creating on-premises VNet..."
-    az network vnet create -g $rg -n $onprem_vnet_name --address-prefix $onprem_vnet_prefix \
-        --subnet-name vm --subnet-prefix $onprem_vm_subnet_prefix \
-        -l $location -o none
-    az network vnet subnet create -g $rg --vnet-name $onprem_vnet_name \
-        -n GatewaySubnet --address-prefix $onprem_gw_subnet_prefix -o none
+    if ! az network vnet show -g $rg -n $onprem_vnet_name &>/dev/null; then
+        az network vnet create -g $rg -n $onprem_vnet_name --address-prefix $onprem_vnet_prefix \
+            --subnet-name vm --subnet-prefix $onprem_vm_subnet_prefix \
+            -l $location -o none
+        az network vnet subnet create -g $rg --vnet-name $onprem_vnet_name \
+            -n GatewaySubnet --address-prefix $onprem_gw_subnet_prefix -o none
+    else
+        log_debug "On-premises VNet already exists, skipping creation."
+    fi
 
     log_debug "Creating VPN Gateway public IPs..."
     az network public-ip create -n hub-vpngw-pip -g $rg -l $location \
@@ -332,73 +422,109 @@ if [[ "$create_vpn" == "yes" ]]; then
     az network public-ip create -n onprem-vpngw-pip -g $rg -l $location \
         --sku Standard --allocation-method Static -o none
 
-    log_info "Creating VPN Gateways (this takes 20-40 minutes)..."
-    az network vnet-gateway create -n hub-vpngw -g $rg --vnet $hub1_name \
-        --public-ip-address hub-vpngw-pip --gateway-type Vpn --vpn-type RouteBased \
-        --sku VpnGw1 --no-wait -o none
-    az network vnet-gateway create -n onprem-vpngw -g $rg --vnet $onprem_vnet_name \
-        --public-ip-address onprem-vpngw-pip --gateway-type Vpn --vpn-type RouteBased \
-        --sku VpnGw1 --no-wait -o none
+    # VPN gateways: only create if they don't exist (takes 20-40 min, skip on redeployment)
+    hub_vpngw_exists=false
+    onprem_vpngw_exists=false
+    az network vnet-gateway show -n hub-vpngw -g $rg &>/dev/null && hub_vpngw_exists=true
+    az network vnet-gateway show -n onprem-vpngw -g $rg &>/dev/null && onprem_vpngw_exists=true
 
-    log_debug "Waiting for VPN Gateways to be provisioned..."
-    az network vnet-gateway wait -n hub-vpngw -g $rg --created 2>/dev/null
-    az network vnet-gateway wait -n onprem-vpngw -g $rg --created 2>/dev/null
-    log_debug "VPN Gateways provisioned."
+    if ! $hub_vpngw_exists || ! $onprem_vpngw_exists; then
+        log_info "Creating VPN Gateways (this takes 20-40 minutes)..."
+        if ! $hub_vpngw_exists; then
+            az network vnet-gateway create -n hub-vpngw -g $rg --vnet $hub1_name \
+                --public-ip-address hub-vpngw-pip --gateway-type Vpn --vpn-type RouteBased \
+                --sku VpnGw1 --no-wait -o none
+        fi
+        if ! $onprem_vpngw_exists; then
+            az network vnet-gateway create -n onprem-vpngw -g $rg --vnet $onprem_vnet_name \
+                --public-ip-address onprem-vpngw-pip --gateway-type Vpn --vpn-type RouteBased \
+                --sku VpnGw1 --no-wait -o none
+        fi
+
+        log_debug "Waiting for VPN Gateways to be provisioned..."
+        az network vnet-gateway wait -n hub-vpngw -g $rg --created 2>/dev/null
+        az network vnet-gateway wait -n onprem-vpngw -g $rg --created 2>/dev/null
+        log_debug "VPN Gateways provisioned."
+    else
+        log_debug "VPN Gateways already exist, skipping creation."
+    fi
 
     hub_vpngw_pip=$(az network public-ip show -n hub-vpngw-pip -g $rg --query ipAddress -o tsv)
     onprem_vpngw_pip=$(az network public-ip show -n onprem-vpngw-pip -g $rg --query ipAddress -o tsv)
     log_debug "Hub VPN GW PIP: $hub_vpngw_pip"
     log_debug "On-prem VPN GW PIP: $onprem_vpngw_pip"
 
-    log_debug "Creating local network gateways..."
-    az network local-gateway create -n onprem-lgw -g $rg -l $location \
-        --gateway-ip-address $onprem_vpngw_pip \
-        --local-address-prefixes $onprem_vnet_prefix -o none
-    az network local-gateway create -n hub-lgw -g $rg -l $location \
-        --gateway-ip-address $hub_vpngw_pip \
-        --local-address-prefixes $hub1_prefix $spoke1_prefix $spoke2_prefix -o none
+    log_debug "Configuring local network gateways..."
+    if az network local-gateway show -n onprem-lgw -g $rg &>/dev/null; then
+        log_debug "Local gateway onprem-lgw already exists, skipping."
+    else
+        az network local-gateway create -n onprem-lgw -g $rg -l $location \
+            --gateway-ip-address $onprem_vpngw_pip \
+            --local-address-prefixes $onprem_vnet_prefix -o none
+    fi
+    if az network local-gateway show -n hub-lgw -g $rg &>/dev/null; then
+        log_debug "Local gateway hub-lgw already exists, skipping."
+    else
+        az network local-gateway create -n hub-lgw -g $rg -l $location \
+            --gateway-ip-address $hub_vpngw_pip \
+            --local-address-prefixes $hub1_prefix $spoke1_prefix $spoke2_prefix -o none
+    fi
 
     log_debug "Creating VPN connections..."
-    az network vpn-connection create -n hub2onprem -g $rg -l $location \
-        --vnet-gateway1 hub-vpngw --local-gateway2 onprem-lgw \
-        --shared-key "$vpn_shared_key" -o none
-    az network vpn-connection create -n onprem2hub -g $rg -l $location \
-        --vnet-gateway1 onprem-vpngw --local-gateway2 hub-lgw \
-        --shared-key "$vpn_shared_key" -o none
-    log_debug "VPN connections created."
+    if az network vpn-connection show -n hub2onprem -g $rg &>/dev/null; then
+        log_debug "VPN connection hub2onprem already exists, skipping."
+    else
+        az network vpn-connection create -n hub2onprem -g $rg -l $location \
+            --vnet-gateway1 hub-vpngw --local-gateway2 onprem-lgw \
+            --shared-key "$vpn_shared_key" -o none
+    fi
+    if az network vpn-connection show -n onprem2hub -g $rg &>/dev/null; then
+        log_debug "VPN connection onprem2hub already exists, skipping."
+    else
+        az network vpn-connection create -n onprem2hub -g $rg -l $location \
+            --vnet-gateway1 onprem-vpngw --local-gateway2 hub-lgw \
+            --shared-key "$vpn_shared_key" -o none
+    fi
+    log_debug "VPN connections configured."
 
     # Add NVA routes: spoke traffic to on-premises goes via NVA in the hub
     log_debug "Adding NVA routes for spoke-to-onprem traffic..."
     for rt in ${spoke1_name}-rt ${spoke2_name}-rt; do
-        az network route-table route create -n to-onprem -g $rg --route-table-name $rt \
-            --address-prefix $onprem_vnet_prefix --next-hop-type VirtualAppliance \
-            --next-hop-ip-address $hub1_nva_private_ip -o none
+        ensure_route "$rt" "to-onprem" "$onprem_vnet_prefix" "$hub1_nva_private_ip"
     done
 fi
 
 ##############################################
-# Verify NVA Configuration
+# Verify NVA Configuration (via az vm run-command)
 ##############################################
 
 if [[ "$debug" == "yes" ]]; then
-    log_debug "Verifying NVA configuration..."
+    log_debug "Verifying NVA configuration via 'az vm run-command'..."
 
-    hub1_ip_fwd=$(ssh -n -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=30 \
-        "$hub1_nva_pip" "sysctl -n net.ipv4.ip_forward" 2>/dev/null) || hub1_ip_fwd="SSH not yet available"
-    log_debug "Hub1 NVA ($hub1_nva_pip): IP forwarding=$hub1_ip_fwd"
-    hub1_iptables=$(ssh -n -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=10 \
-        "$hub1_nva_pip" "sudo iptables -t nat -L POSTROUTING -n" 2>/dev/null) || hub1_iptables="SSH not yet available"
-    log_debug "Hub1 NVA iptables NAT rules:"
-    echo "$hub1_iptables"
+    # Helper to extract stdout from run-command output
+    extract_stdout() {
+        local output="$1"
+        output="${output#*\[stdout\]}"
+        output="${output%%\[stderr\]*}"
+        echo "$output"
+    }
+
+    hub1_result=$(az vm run-command invoke -g "$rg" -n "$hub1_nva_name" \
+        --command-id RunShellScript \
+        --scripts "sysctl -n net.ipv4.ip_forward; echo '---'; sudo iptables -t nat -L POSTROUTING -n" \
+        --query 'value[0].message' -o tsv --only-show-errors 2>/dev/null) || hub1_result=""
+    hub1_stdout=$(extract_stdout "$hub1_result")
+    log_debug "Hub1 NVA ($hub1_nva_name) IP forwarding + iptables:"
+    echo "$hub1_stdout"
 
     if [[ "$create_hub2" == "yes" ]]; then
-        hub2_ip_fwd=$(ssh -n -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=30 \
-            "$hub2_nva_pip" "sysctl -n net.ipv4.ip_forward" 2>/dev/null) || hub2_ip_fwd="SSH not yet available"
-        log_debug "Hub2 NVA ($hub2_nva_pip): IP forwarding=$hub2_ip_fwd"
-        hub2_iptables=$(ssh -n -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=10 \
-            "$hub2_nva_pip" "sudo iptables -t nat -L POSTROUTING -n" 2>/dev/null) || hub2_iptables="SSH not yet available"
-        log_debug "Hub2 NVA iptables NAT rules:"
-        echo "$hub2_iptables"
+        hub2_result=$(az vm run-command invoke -g "$rg" -n "$hub2_nva_name" \
+            --command-id RunShellScript \
+            --scripts "sysctl -n net.ipv4.ip_forward; echo '---'; sudo iptables -t nat -L POSTROUTING -n" \
+            --query 'value[0].message' -o tsv --only-show-errors 2>/dev/null) || hub2_result=""
+        hub2_stdout=$(extract_stdout "$hub2_result")
+        log_debug "Hub2 NVA ($hub2_nva_name) IP forwarding + iptables:"
+        echo "$hub2_stdout"
     fi
 fi
 

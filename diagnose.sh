@@ -132,44 +132,53 @@ az network vnet-gateway show -g "$rg" -n hub-vpngw &>/dev/null && vpn_exists=tru
 function diag_routing() {
     section "ROUTING DIAGNOSTICS"
 
-    # Iterate all route tables in the resource group
-    local route_tables
-    route_tables=$(az network route-table list -g "$rg" --query "[].name" -o tsv 2>/dev/null)
+    # Browse all VNets and their subnets, showing the route table and routes for each
+    local vnets
+    vnets=$(az network vnet list -g "$rg" --query "[].name" -o tsv 2>/dev/null)
 
-    while IFS= read -r rt_name; do
-        [[ -z "$rt_name" ]] && continue
-        subsection "Route table: $rt_name"
+    while IFS= read -r vnet_name; do
+        [[ -z "$vnet_name" ]] && continue
+        subsection "VNet: $vnet_name"
 
-        # Which subnets is this RT attached to?
-        local subnets
-        subnets=$(az network route-table show -g "$rg" -n "$rt_name" \
-            --query "subnets[].id" -o tsv 2>/dev/null)
-        if [[ -n "$subnets" ]]; then
-            echo "  Attached to subnets:"
-            while IFS= read -r sid; do
-                [[ -z "$sid" ]] && continue
-                echo "    - $(subnet_short "$sid")"
-            done <<< "$subnets"
-        else
-            echo -e "  ${RED}Not attached to any subnet${NC}"
-        fi
+        local subnets_json
+        subnets_json=$(az network vnet subnet list -g "$rg" --vnet-name "$vnet_name" \
+            --query "[].{name:name, prefix:addressPrefix, rtId:routeTable.id}" -o json 2>/dev/null)
+        local subnet_count
+        subnet_count=$(echo "$subnets_json" | jq 'length')
 
-        # Gateway route propagation
-        local disable_bgp
-        disable_bgp=$(az network route-table show -g "$rg" -n "$rt_name" \
-            --query "disableBgpRoutePropagation" -o tsv 2>/dev/null)
-        if [[ "$disable_bgp" == "true" ]]; then
-            echo -e "  Gateway route propagation: ${RED}DISABLED${NC}"
-        else
-            echo -e "  Gateway route propagation: ${GREEN}ENABLED${NC}"
-        fi
+        for (( idx=0; idx < subnet_count; idx++ )); do
+            local sn_name sn_prefix rt_id
+            sn_name=$(echo "$subnets_json" | jq -r ".[$idx].name")
+            sn_prefix=$(echo "$subnets_json" | jq -r ".[$idx].prefix")
+            rt_id=$(echo "$subnets_json" | jq -r ".[$idx].rtId // empty")
 
-        # Routes
-        echo "  Routes:"
-        az network route-table route list -g "$rg" --route-table-name "$rt_name" \
-            --query "[].{Name:name, Prefix:addressPrefix, NextHopType:nextHopType, NextHopIP:nextHopIpAddress}" \
-            -o table 2>/dev/null | sed 's/^/    /'
-    done <<< "$route_tables"
+            echo "  Subnet: $sn_name ($sn_prefix)"
+            if [[ -z "$rt_id" ]]; then
+                echo -e "    Route table: ${YELLOW}none${NC}"
+            else
+                local rt_name
+                rt_name=$(id_name "$rt_id")
+                echo "    Route table: $rt_name"
+
+                # Gateway route propagation
+                local disable_bgp
+                disable_bgp=$(az network route-table show -g "$rg" -n "$rt_name" \
+                    --query "disableBgpRoutePropagation" -o tsv 2>/dev/null)
+                if [[ "$disable_bgp" == "true" ]]; then
+                    echo -e "    Gateway route propagation: ${RED}DISABLED${NC}"
+                else
+                    echo -e "    Gateway route propagation: ${GREEN}ENABLED${NC}"
+                fi
+
+                # Routes
+                echo "    Routes:"
+                az network route-table route list -g "$rg" --route-table-name "$rt_name" \
+                    --query "[].{Name:name, Prefix:addressPrefix, NextHopType:nextHopType, NextHopIP:nextHopIpAddress}" \
+                    -o table 2>/dev/null | sed 's/^/      /'
+            fi
+            echo ""
+        done
+    done <<< "$vnets"
 
     # Effective routes on NVA NICs
     for nva_name in $hub1_nva_name $hub2_nva_name; do
@@ -234,33 +243,41 @@ function diag_nva() {
             --query "ipAddress" -o tsv 2>/dev/null) || public_ip="none"
         echo "  Public IP: $public_ip"
 
-        # OS-level checks via SSH
-        if [[ "$vm_status" == "PowerState/running" && "$public_ip" != "none" ]]; then
-            echo "  OS diagnostics (via SSH):"
+        # OS-level checks via az vm run-command
+        if [[ "$vm_status" == "PowerState/running" ]]; then
+            echo "  OS diagnostics (via az vm run-command):"
 
-            # sysctl ip_forward
-            local ip_fwd
-            ip_fwd=$(ssh -n -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=10 \
-                "$public_ip" "sysctl -n net.ipv4.ip_forward" 2>/dev/null) || ip_fwd="SSH failed"
-            if [[ "$ip_fwd" == "1" ]]; then
-                echo -e "    net.ipv4.ip_forward: ${GREEN}$ip_fwd${NC}"
+            local os_result
+            os_result=$(az vm run-command invoke -g "$rg" -n "$nva_name" \
+                --command-id RunShellScript \
+                --scripts "echo '== ip_forward =='; sysctl -n net.ipv4.ip_forward; echo '== iptables =='; sudo iptables -t nat -L POSTROUTING -n --line-numbers; echo '== routes =='; ip route" \
+                --query 'value[0].message' -o tsv --only-show-errors 2>/dev/null) || os_result=""
+
+            if [[ -n "$os_result" ]]; then
+                local stdout="${os_result#*\[stdout\]}"
+                stdout="${stdout%%\[stderr\]*}"
+
+                # Parse ip_forward value
+                local ip_fwd
+                ip_fwd=$(echo "$stdout" | sed -n '/== ip_forward ==/,/== iptables ==/{/==/d;p;}' | tr -d '[:space:]')
+                if [[ "$ip_fwd" == "1" ]]; then
+                    echo -e "    net.ipv4.ip_forward: ${GREEN}$ip_fwd${NC}"
+                else
+                    echo -e "    net.ipv4.ip_forward: ${RED}${ip_fwd:-unknown}${NC}"
+                fi
+
+                # Parse iptables output
+                echo "    iptables NAT POSTROUTING rules:"
+                echo "$stdout" | sed -n '/== iptables ==/,/== routes ==/{/==/d;p;}' | sed 's/^/      /'
+
+                # Parse kernel routes
+                echo "    Kernel routing table:"
+                echo "$stdout" | sed -n '/== routes ==/,$ {/== routes ==/d;p;}' | sed 's/^/      /'
             else
-                echo -e "    net.ipv4.ip_forward: ${RED}$ip_fwd${NC}"
+                echo -e "    ${YELLOW}(run-command returned no output)${NC}"
             fi
-
-            # iptables NAT POSTROUTING
-            echo "    iptables NAT POSTROUTING rules:"
-            ssh -n -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=10 \
-                "$public_ip" "sudo iptables -t nat -L POSTROUTING -n --line-numbers" 2>/dev/null \
-                | sed 's/^/      /' || echo "      (SSH failed)"
-
-            # Kernel routing table
-            echo "    Kernel routing table:"
-            ssh -n -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=10 \
-                "$public_ip" "ip route" 2>/dev/null \
-                | sed 's/^/      /' || echo "      (SSH failed)"
         else
-            echo -e "  OS diagnostics: ${YELLOW}skipped (VM not running or no public IP)${NC}"
+            echo -e "  OS diagnostics: ${YELLOW}skipped (VM not running)${NC}"
         fi
     done
 }
@@ -272,61 +289,103 @@ function diag_nva() {
 function diag_nsg() {
     section "NSG DIAGNOSTICS"
 
-    # Iterate all NSGs
-    local nsgs
-    nsgs=$(az network nsg list -g "$rg" --query "[].name" -o tsv 2>/dev/null)
-
-    while IFS= read -r nsg_name; do
-        [[ -z "$nsg_name" ]] && continue
-        subsection "NSG: $nsg_name"
-
-        # Attached subnets
-        local nsg_subnets
-        nsg_subnets=$(az network nsg show -g "$rg" -n "$nsg_name" \
-            --query "subnets[].id" -o tsv 2>/dev/null)
-        if [[ -n "$nsg_subnets" ]]; then
-            echo "  Attached to subnets:"
-            while IFS= read -r sid; do
-                [[ -z "$sid" ]] && continue
-                echo "    - $(subnet_short "$sid")"
-            done <<< "$nsg_subnets"
-        else
-            echo "  Not attached to any subnet"
-        fi
-
-        # Attached NICs
-        local nsg_nics
-        nsg_nics=$(az network nsg show -g "$rg" -n "$nsg_name" \
-            --query "networkInterfaces[].id" -o tsv 2>/dev/null)
-        if [[ -n "$nsg_nics" ]]; then
-            echo "  Attached to NICs:"
-            while IFS= read -r nic_id; do
-                [[ -z "$nic_id" ]] && continue
-                echo "    - $(id_name "$nic_id")"
-            done <<< "$nsg_nics"
-        else
-            echo "  Not attached to any NIC"
-        fi
-
-        # Security rules
-        echo "  Security rules:"
+    # Helper: print security rules for an NSG
+    function show_nsg_rules() {
+        local nsg_name=$1
+        local indent=$2
         az network nsg rule list -g "$rg" --nsg-name "$nsg_name" \
             --query "sort_by([],&priority)[].{Priority:priority, Name:name, Dir:direction, Access:access, Proto:protocol, SrcPrefix:sourceAddressPrefix, DstPort:destinationPortRange}" \
-            -o table 2>/dev/null | sed 's/^/    /'
-    done <<< "$nsgs"
+            -o table 2>/dev/null | sed "s/^/${indent}/"
+    }
 
-    # Check for NICs without an NSG
-    subsection "NICs without NSG"
-    local nics_no_nsg
-    nics_no_nsg=$(az network nic list -g "$rg" \
-        --query "[?networkSecurityGroup==null].name" -o tsv 2>/dev/null)
-    if [[ -n "$nics_no_nsg" ]]; then
-        while IFS= read -r nic_name; do
-            [[ -z "$nic_name" ]] && continue
-            echo -e "  ${YELLOW}WARNING: $nic_name has no NSG${NC}"
-        done <<< "$nics_no_nsg"
-    else
-        echo -e "  ${GREEN}All NICs have an NSG attached${NC}"
+    # Browse all VMs in the resource group
+    local vms
+    vms=$(az vm list -g "$rg" --query "[].name" -o tsv 2>/dev/null)
+
+    while IFS= read -r vm_name; do
+        [[ -z "$vm_name" ]] && continue
+        subsection "VM: $vm_name"
+
+        # Get NICs attached to this VM
+        local nic_ids
+        nic_ids=$(az vm show -g "$rg" -n "$vm_name" \
+            --query "networkProfile.networkInterfaces[].id" -o tsv 2>/dev/null)
+
+        while IFS= read -r nic_id; do
+            [[ -z "$nic_id" ]] && continue
+            local nic_name
+            nic_name=$(id_name "$nic_id")
+            echo "  NIC: $nic_name"
+
+            # NIC-level NSG
+            local nic_nsg
+            nic_nsg=$(az network nic show -g "$rg" -n "$nic_name" \
+                --query "networkSecurityGroup.id" -o tsv 2>/dev/null)
+            if [[ -n "$nic_nsg" && "$nic_nsg" != "None" ]]; then
+                local nic_nsg_name
+                nic_nsg_name=$(id_name "$nic_nsg")
+                echo -e "    NIC-level NSG: ${GREEN}$nic_nsg_name${NC}"
+                show_nsg_rules "$nic_nsg_name" "      "
+            else
+                echo -e "    NIC-level NSG: ${YELLOW}none${NC}"
+            fi
+
+            # Subnet-level NSG (from the subnet of the NIC's first IP config)
+            local subnet_id
+            subnet_id=$(az network nic show -g "$rg" -n "$nic_name" \
+                --query "ipConfigurations[0].subnet.id" -o tsv 2>/dev/null)
+            if [[ -n "$subnet_id" ]]; then
+                local subnet_display
+                subnet_display=$(subnet_short "$subnet_id")
+                local subnet_nsg
+                subnet_nsg=$(az network vnet subnet show --ids "$subnet_id" \
+                    --query "networkSecurityGroup.id" -o tsv 2>/dev/null)
+                if [[ -n "$subnet_nsg" && "$subnet_nsg" != "None" ]]; then
+                    local subnet_nsg_name
+                    subnet_nsg_name=$(id_name "$subnet_nsg")
+                    echo -e "    Subnet-level NSG ($subnet_display): ${GREEN}$subnet_nsg_name${NC}"
+                    show_nsg_rules "$subnet_nsg_name" "      "
+                else
+                    echo -e "    Subnet-level NSG ($subnet_display): ${YELLOW}none${NC}"
+                fi
+            fi
+            echo ""
+        done <<< "$nic_ids"
+    done <<< "$vms"
+
+    # Browse VNRA resources
+    local vnras
+    vnras=$(az resource list -g "$rg" \
+        --resource-type "Microsoft.Network/virtualNetworkAppliances" \
+        --query "[].name" -o tsv 2>/dev/null) || true
+
+    if [[ -n "$vnras" ]]; then
+        while IFS= read -r vnra_name; do
+            [[ -z "$vnra_name" ]] && continue
+            subsection "VNRA: $vnra_name"
+
+            local vnra_subnet_id
+            vnra_subnet_id=$(az resource show -g "$rg" \
+                --resource-type "Microsoft.Network/virtualNetworkAppliances" \
+                -n "$vnra_name" --query "properties.subnet.id" -o tsv 2>/dev/null) || true
+            if [[ -n "$vnra_subnet_id" ]]; then
+                local vnra_subnet_display
+                vnra_subnet_display=$(subnet_short "$vnra_subnet_id")
+                local vnra_subnet_nsg
+                vnra_subnet_nsg=$(az network vnet subnet show --ids "$vnra_subnet_id" \
+                    --query "networkSecurityGroup.id" -o tsv 2>/dev/null)
+                if [[ -n "$vnra_subnet_nsg" && "$vnra_subnet_nsg" != "None" ]]; then
+                    local vnra_nsg_name
+                    vnra_nsg_name=$(id_name "$vnra_subnet_nsg")
+                    echo -e "  Subnet-level NSG ($vnra_subnet_display): ${GREEN}$vnra_nsg_name${NC}"
+                    show_nsg_rules "$vnra_nsg_name" "    "
+                else
+                    echo -e "  Subnet-level NSG ($vnra_subnet_display): ${YELLOW}none${NC}"
+                fi
+            else
+                echo -e "  ${YELLOW}Could not determine VNRA subnet${NC}"
+            fi
+        done <<< "$vnras"
     fi
 }
 

@@ -2,9 +2,11 @@
 packages:
   - iperf3
   - qperf
+  - nginx
 runcmd:
   - sysctl -w net.core.rmem_max=134217728
   - sysctl -w net.core.wmem_max=134217728
+  - echo "Hello world" >/var/www/html/index.html
   - nohup iperf3 -s -D
   - setsid -f qperf --listen_port 19765 >/dev/null 2>&1
   - echo "Cloud-init for VNRA test VM complete"

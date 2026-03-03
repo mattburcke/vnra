@@ -88,6 +88,7 @@ function describe_scenario() {
             echo "    Hub VM RTs:   local spoke routes deleted;"
             echo "                  cross-hub routes -> remote hub NVA"
             echo "    VNRA RTs:     cleared (not used)"
+            echo "    GW Subnet RT: spoke routes -> NVA"
             ;;
         2)
             echo "Scenario 2: Forwarding via VNRA (default)"
@@ -104,6 +105,7 @@ function describe_scenario() {
             echo "    Spoke RTs:    all routes -> local VNRA (onprem stays -> NVA)"
             echo "    Hub VM RTs:   local spoke routes -> local VNRA"
             echo "    VNRA RTs:     cross-hub routes -> remote VNRA"
+            echo "    GW Subnet RT: spoke routes -> VNRA"
             ;;
         3)
             echo "Scenario 3: Onprem via VNRA (no NVA)"
@@ -120,6 +122,7 @@ function describe_scenario() {
             echo "    Spoke RTs:    all routes (incl. onprem) -> local VNRA"
             echo "    Hub VM RTs:   local spoke routes -> local VNRA"
             echo "    VNRA RTs:     cross-hub routes -> remote VNRA (no onprem route)"
+            echo "    GW Subnet RT: spoke routes -> VNRA"
             ;;
         4)
             echo "Scenario 4: Onprem via VNRA + NVA chain"
@@ -137,6 +140,7 @@ function describe_scenario() {
             echo "    Hub VM RTs:   local spoke routes -> local VNRA"
             echo "    VNRA RTs:     cross-hub routes -> remote VNRA;"
             echo "                  onprem -> local NVA"
+            echo "    GW Subnet RT: spoke routes -> NVA"
             ;;
     esac
 }
@@ -197,6 +201,7 @@ hub1vm_rt="hubvm-rt"
 hub2vm_rt="hub2vm-rt"
 hub1vnra_rt="hubvnra-rt"
 hub2vnra_rt="hub2vnra-rt"
+hub1gw_rt="hubgw-rt"
 
 ##############################################
 # Discover NVA private IPs
@@ -223,6 +228,13 @@ if az network vnet show -g "$rg" -n hub2 &>/dev/null; then
     else
         log_debug "Hub2 NVA IP: $hub2_nva_ip"
     fi
+fi
+
+# Check if GatewaySubnet route table exists (only when VPN/onprem is deployed)
+gw_rt_exists=false
+if az network route-table show -g "$rg" -n "$hub1gw_rt" &>/dev/null; then
+    gw_rt_exists=true
+    log_debug "GatewaySubnet route table found: $hub1gw_rt"
 fi
 
 ##############################################
@@ -352,6 +364,13 @@ case $scenario in
         log_debug "Clearing hub1 VNRA route table..."
         clear_va_routes "$hub1vnra_rt"
 
+        # GatewaySubnet RT: spoke routes -> NVA (return path symmetry)
+        if $gw_rt_exists; then
+            log_debug "Updating GatewaySubnet route table -> NVA..."
+            ensure_route "$hub1gw_rt" "to-spoke1" "$spoke1_prefix" "$hub1_nva_ip"
+            ensure_route "$hub1gw_rt" "to-spoke2" "$spoke2_prefix" "$hub1_nva_ip"
+        fi
+
         if $hub2_exists && [[ -n "$hub2_nva_ip" ]]; then
             # Hub1 spoke RTs: cross-hub routes -> hub1 NVA
             ensure_route "$spoke1_rt" "to-spoke3" "$spoke3_prefix" "$hub1_nva_ip"
@@ -441,6 +460,13 @@ case $scenario in
             ensure_route "$hub1vnra_rt" "to-spoke4" "$spoke4_prefix" "$vnra2_ip"
         fi
 
+        # GatewaySubnet RT: spoke routes -> VNRA (return path symmetry)
+        if $gw_rt_exists; then
+            log_debug "Updating GatewaySubnet route table -> VNRA..."
+            ensure_route "$hub1gw_rt" "to-spoke1" "$spoke1_prefix" "$vnra1_ip"
+            ensure_route "$hub1gw_rt" "to-spoke2" "$spoke2_prefix" "$vnra1_ip"
+        fi
+
         if $hub2_exists && [[ -n "$hub2_nva_ip" ]]; then
             # --- Hub2 ---
             log_debug "Updating hub2 spoke route tables -> VNRA..."
@@ -515,6 +541,13 @@ case $scenario in
             ensure_route "$hub1vnra_rt" "to-spoke4" "$spoke4_prefix" "$vnra2_ip"
         fi
 
+        # GatewaySubnet RT: spoke routes -> VNRA (return path symmetry)
+        if $gw_rt_exists; then
+            log_debug "Updating GatewaySubnet route table -> VNRA..."
+            ensure_route "$hub1gw_rt" "to-spoke1" "$spoke1_prefix" "$vnra1_ip"
+            ensure_route "$hub1gw_rt" "to-spoke2" "$spoke2_prefix" "$vnra1_ip"
+        fi
+
         if $hub2_exists && [[ -n "$hub2_nva_ip" ]]; then
             # --- Hub2 ---
             log_debug "Updating hub2 spoke route tables -> VNRA..."
@@ -586,6 +619,13 @@ case $scenario in
         if $hub2_exists; then
             ensure_route "$hub1vnra_rt" "to-spoke3" "$spoke3_prefix" "$vnra2_ip"
             ensure_route "$hub1vnra_rt" "to-spoke4" "$spoke4_prefix" "$vnra2_ip"
+        fi
+
+        # GatewaySubnet RT: spoke routes -> NVA (return path symmetry)
+        if $gw_rt_exists; then
+            log_debug "Updating GatewaySubnet route table -> NVA..."
+            ensure_route "$hub1gw_rt" "to-spoke1" "$spoke1_prefix" "$hub1_nva_ip"
+            ensure_route "$hub1gw_rt" "to-spoke2" "$spoke2_prefix" "$hub1_nva_ip"
         fi
 
         if $hub2_exists && [[ -n "$hub2_nva_ip" ]]; then
