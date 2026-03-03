@@ -24,6 +24,7 @@ rg=vnra-test
 query=all
 debug=no
 timespan=PT1H
+row_limit=20
 
 # Logging helpers
 function log_info()  { echo "$(date -u +"%Y-%m-%dT%H:%M:%SZ") INFO:    $*"; }
@@ -39,6 +40,8 @@ while [[ $# -gt 0 ]]; do
             rg="${1#*=}"; shift ;;
         -t=*|--timespan=*)
             timespan="${1#*=}"; shift ;;
+        -r=*|--row-limit=*)
+            row_limit="${1#*=}"; shift ;;
         --debug)
             debug=yes; shift ;;
         -h|--help)
@@ -127,75 +130,145 @@ function run_query() {
 
 function query_summary() {
     run_query "Traffic Summary (source -> destination)" \
-        "NTANetAnalytics
-        | where SubType_s == 'FlowLog'
-        | summarize FlowCount=count(), TotalBytesSent=sum(BytesSentSourceToDestination_d), TotalBytesRecv=sum(BytesSentDestinationToSource_d) by SrcIP_s, DestIP_s, DestPort_d, L7Protocol_s
-        | top 20 by FlowCount desc"
+        "let IpDetailsSubset = NTAIpDetails
+        | project Ip, Location, PublicIpDetails;
+        NTANetAnalytics
+        | where SubType == 'FlowLog'
+        // Classify Src/Dest in private/public and optionally filter
+        | extend DestType=iff(isnotempty(DestSubnet), 'Private', 'Public')
+        | extend SrcType=iff(isnotempty(SrcSubnet), 'Private', 'Public')
+        // Standard format for DestPublicIp
+        | extend DestPublicIpsList = split(DestPublicIps, ' ')
+        | mv-expand DestPublicIpsList
+        | extend DestIp = iff(isempty(DestIp), tostring(split(DestPublicIpsList, '|')[0]), DestIp)
+        | project-away DestPublicIpsList, DestPublicIps
+        // Standard format for SrcPublicIp
+        | extend SrcPublicIpsList = split(SrcPublicIps, ' ')
+        | mv-expand SrcPublicIpsList
+        | extend SrcIp = iff(isempty(SrcIp), tostring(split(SrcPublicIpsList, '|')[0]), SrcIp)
+        | project-away SrcPublicIpsList, SrcPublicIps
+        // Create 'Direction' field
+        | extend Direction = iff(isempty(SrcIp), 'Inbound', 'Outbound')
+        // Enrich with NTAIpDetails, both for src and dest
+        | lookup kind=leftouter IpDetailsSubset on \$left.DestIp==\$right.Ip
+        | lookup kind=leftouter IpDetailsSubset on \$left.SrcIp==\$right.Ip
+        // Consolidate Location and IPinfo
+        | extend Location = coalesce(Location, Location1) | project-away Location1
+        | extend PublicIpDetails = coalesce(PublicIpDetails, PublicIpDetails1) | project-away PublicIpDetails1
+        // Summarize
+        | summarize FlowCount=count(), TotalBytes=sum(BytesSrcToDest + BytesDestToSrc) by SrcIp, DestIp, DestPort, L4Protocol, PublicIpDetails, Location
+        | top $row_limit by FlowCount desc"
 }
 
 function query_denied() {
     run_query "Denied Flows (NSG drops)" \
         "NTANetAnalytics
-        | where SubType_s == 'FlowLog'
-        | where FlowStatus_s == 'D'
-        | summarize DeniedFlows=count() by SrcIP_s, DestIP_s, DestPort_d, L4Protocol_s, NSGRule_s
-        | top 20 by DeniedFlows desc"
+        | where SubType == 'FlowLog'
+        | where DeniedInFlows > 0 or DeniedOutFlows > 0
+        | summarize DeniedIn=sum(DeniedInFlows), DeniedOut=sum(DeniedOutFlows) by SrcIp, DestIp, DestPort, L4Protocol, AclRule
+        | extend TotalDenied=DeniedIn + DeniedOut
+        | top $row_limit by TotalDenied desc"
+}
+
+function query_private() {
+    run_query "Talkers with private IP addresses by bytes" \
+        "NTANetAnalytics
+        | where SubType == 'FlowLog'
+        | where isnotempty(SrcIp) and isnotempty(DestIp)
+        | where ipv4_is_private(SrcIp) and ipv4_is_private(DestIp)
+        | summarize TotalBytes=sum(BytesSrcToDest+BytesDestToSrc) by SrcIp, DestIp
+        | top $row_limit by TotalBytes desc"
 }
 
 function query_top() {
-    run_query "Top Talkers by Bytes" \
+    run_query "Traffic Summary (source -> destination)" \
+        "let IpDetailsSubset = NTAIpDetails
+        | project Ip, Location, PublicIpDetails;
+        NTANetAnalytics
+        | where SubType == 'FlowLog'
+        // Classify Src/Dest in private/public and optionally filter
+        | extend DestType=iff(isnotempty(DestSubnet), 'Private', 'Public')
+        | extend SrcType=iff(isnotempty(SrcSubnet), 'Private', 'Public')
+        // Standard format for DestPublicIp
+        | extend DestPublicIpsList = split(DestPublicIps, ' ')
+        | mv-expand DestPublicIpsList
+        | extend DestIp = iff(isempty(DestIp), tostring(split(DestPublicIpsList, '|')[0]), DestIp)
+        | project-away DestPublicIpsList, DestPublicIps
+        // Standard format for SrcPublicIp
+        | extend SrcPublicIpsList = split(SrcPublicIps, ' ')
+        | mv-expand SrcPublicIpsList
+        | extend SrcIp = iff(isempty(SrcIp), tostring(split(SrcPublicIpsList, '|')[0]), SrcIp)
+        | project-away SrcPublicIpsList, SrcPublicIps
+        // Create 'Direction' field
+        | extend Direction = iff(isempty(SrcIp), 'Inbound', 'Outbound')
+        // Enrich with NTAIpDetails, both for src and dest
+        | lookup kind=leftouter IpDetailsSubset on \$left.DestIp==\$right.Ip
+        | lookup kind=leftouter IpDetailsSubset on \$left.SrcIp==\$right.Ip
+        // Consolidate Location and IPinfo
+        | extend Location = coalesce(Location, Location1) | project-away Location1
+        | extend PublicIpDetails = coalesce(PublicIpDetails, PublicIpDetails1) | project-away PublicIpDetails1
+        // Summarize
+        | summarize FlowCount=count(), TotalBytes=sum(BytesSrcToDest + BytesDestToSrc) by SrcIp, DestIp, DestPort, L4Protocol
+        | top $row_limit by TotalBytes desc"
+}
+
+function query_top_subnets() {
+    run_query "Top Talker subnets by Bytes" \
         "NTANetAnalytics
-        | where SubType_s == 'FlowLog'
-        | summarize TotalBytes=sum(BytesSentSourceToDestination_d) + sum(BytesSentDestinationToSource_d) by SrcIP_s, DestIP_s
+        | where SubType == 'FlowLog'
+        | where isnotempty(SrcSubnet) and isnotempty(DestSubnet)
+        | summarize TotalBytes=sum(BytesSrcToDest + BytesDestToSrc) by SrcSubnet, DestSubnet
         | top 20 by TotalBytes desc"
 }
 
 function query_protocols() {
     run_query "Traffic by Protocol" \
         "NTANetAnalytics
-        | where SubType_s == 'FlowLog'
-        | summarize FlowCount=count(), TotalBytes=sum(BytesSentSourceToDestination_d) + sum(BytesSentDestinationToSource_d) by L4Protocol_s, L7Protocol_s
-        | order by TotalBytes desc"
+        | where SubType == 'FlowLog'
+        | summarize FlowCount=count(), TotalBytes=sum(BytesSrcToDest + BytesDestToSrc) by L4Protocol, DestPort
+        | order by TotalBytes desc
+        | take $row_limit"
 }
 
 function query_vnra() {
     run_query "Flows Through VNRA ($vnra1_ip / $vnra2_ip)" \
         "NTANetAnalytics
-        | where SubType_s == 'FlowLog'
-        | where SrcIP_s in ('$vnra1_ip', '$vnra2_ip') or DestIP_s in ('$vnra1_ip', '$vnra2_ip')
-        | summarize FlowCount=count(), TotalBytes=sum(BytesSentSourceToDestination_d) by SrcIP_s, DestIP_s, DestPort_d, L7Protocol_s
-        | top 20 by FlowCount desc"
+        | where SubType == 'FlowLog'
+        | where SrcIp in ('$vnra1_ip', '$vnra2_ip') or DestIp in ('$vnra1_ip', '$vnra2_ip')
+        | summarize FlowCount=count(), TotalBytes=sum(BytesSrcToDest) by SrcIp, DestIp, DestPort, L4Protocol
+        | top $row_limit by FlowCount desc"
 }
 
 function query_nva() {
     run_query "Flows Through NVA (hub VM subnet 10.1.0.64/26, 10.2.0.64/26)" \
         "NTANetAnalytics
-        | where SubType_s == 'FlowLog'
-        | where (SrcIP_s startswith '10.1.0.' and toint(split(SrcIP_s, '.')[3]) >= 64 and toint(split(SrcIP_s, '.')[3]) < 128)
-             or (DestIP_s startswith '10.1.0.' and toint(split(DestIP_s, '.')[3]) >= 64 and toint(split(DestIP_s, '.')[3]) < 128)
-             or (SrcIP_s startswith '10.2.0.' and toint(split(SrcIP_s, '.')[3]) >= 64 and toint(split(SrcIP_s, '.')[3]) < 128)
-             or (DestIP_s startswith '10.2.0.' and toint(split(DestIP_s, '.')[3]) >= 64 and toint(split(DestIP_s, '.')[3]) < 128)
-        | summarize FlowCount=count(), TotalBytes=sum(BytesSentSourceToDestination_d) by SrcIP_s, DestIP_s, DestPort_d
-        | top 20 by FlowCount desc"
+        | where SubType == 'FlowLog'
+        | where (SrcIp startswith '10.1.0.' and toint(split(SrcIp, '.')[3]) >= 64 and toint(split(SrcIp, '.')[3]) < 128)
+             or (DestIp startswith '10.1.0.' and toint(split(DestIp, '.')[3]) >= 64 and toint(split(DestIp, '.')[3]) < 128)
+             or (SrcIp startswith '10.2.0.' and toint(split(SrcIp, '.')[3]) >= 64 and toint(split(SrcIp, '.')[3]) < 128)
+             or (DestIp startswith '10.2.0.' and toint(split(DestIp, '.')[3]) >= 64 and toint(split(DestIp, '.')[3]) < 128)
+        | summarize FlowCount=count(), TotalBytes=sum(BytesSrcToDest) by SrcIp, DestIp, DestPort
+        | top $row_limit by FlowCount desc"
 }
 
 function query_cross() {
     run_query "Cross-Hub Traffic (10.1.x.x <-> 10.2.x.x)" \
         "NTANetAnalytics
-        | where SubType_s == 'FlowLog'
-        | where (SrcIP_s startswith '10.1.' and DestIP_s startswith '10.2.')
-             or (SrcIP_s startswith '10.2.' and DestIP_s startswith '10.1.')
-        | summarize FlowCount=count(), TotalBytesSent=sum(BytesSentSourceToDestination_d), TotalBytesRecv=sum(BytesSentDestinationToSource_d) by SrcIP_s, DestIP_s, DestPort_d, L7Protocol_s
-        | top 20 by FlowCount desc"
+        | where SubType == 'FlowLog'
+        | where (SrcIp startswith '10.1.' and DestIp startswith '10.2.')
+             or (SrcIp startswith '10.2.' and DestIp startswith '10.1.')
+        | summarize FlowCount=count(), TotalBytesSent=sum(BytesSrcToDest), TotalBytesRecv=sum(BytesDestToSrc) by SrcIp, DestIp, DestPort, L4Protocol
+        | top $row_limit by FlowCount desc"
 }
 
 function query_onprem() {
     run_query "On-Premises VPN Traffic (192.168.0.0/24)" \
         "NTANetAnalytics
-        | where SubType_s == 'FlowLog'
-        | where SrcIP_s startswith '192.168.0.' or DestIP_s startswith '192.168.0.'
-        | summarize FlowCount=count(), TotalBytes=sum(BytesSentSourceToDestination_d) + sum(BytesSentDestinationToSource_d) by SrcIP_s, DestIP_s, DestPort_d, L4Protocol_s
-        | top 20 by FlowCount desc"
+        | where SubType == 'FlowLog'
+        | where FlowType == 'S2S'
+             or SrcIp startswith '192.168.0.' or DestIp startswith '192.168.0.'
+        | summarize FlowCount=count(), TotalBytes=sum(BytesSrcToDest + BytesDestToSrc) by SrcIp, DestIp, DestPort, L4Protocol
+        | top $row_limit by FlowCount desc"
 }
 
 ##############################################
@@ -205,8 +278,10 @@ function query_onprem() {
 case $query in
     all)
         query_summary
+        query_private
         query_denied
         query_top
+        query_top_subnets
         query_protocols
         query_vnra
         query_nva
@@ -214,8 +289,10 @@ case $query in
         query_onprem
         ;;
     summary)   query_summary ;;
+    private)   query_private ;;
     denied)    query_denied ;;
     top)       query_top ;;
+    top_subnets) query_top_subnets ;;
     protocols) query_protocols ;;
     vnra)      query_vnra ;;
     nva)       query_nva ;;
@@ -223,7 +300,7 @@ case $query in
     onprem)    query_onprem ;;
     *)
         log_warn "Unknown query: $query"
-        echo "Valid queries: all, summary, denied, top, protocols, vnra, nva, cross, onprem"
+        echo "Valid queries: all, summary, private, denied, top, top_subnets, protocols, vnra, nva, cross, onprem"
         exit 1
         ;;
 esac
