@@ -53,6 +53,7 @@ Each hub contains:
 - Azure CLI (`az`) installed and logged in
 - A subscription with the `Microsoft.Network/AllowVirtualNetworkAppliance` feature flag registered
 - Bash shell (WSL, Linux, or macOS)
+- jq installed (i.e. winget install jqlang.jq)
 
 ### 1. Deploy the infrastructure
 

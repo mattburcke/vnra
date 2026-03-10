@@ -70,8 +70,8 @@ fi
 # Variables
 ##############################################
 
-vm_size=Standard_B1s        # For NVA VM
-admin_username=$(whoami)
+vm_size=Standard_D2ads_v6    # For NVA VM
+admin_username=$(whoami | sed 's/.*[+\\]//')
 vnra_bandwidth=50
 
 # Hub1
